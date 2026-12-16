@@ -505,7 +505,7 @@ pub fn to_convex_json(value: &ConvexValue) -> JsonValue {
                     JsonValue::String(BASE64_STANDARD.encode(f.to_le_bytes())),
                 );
                 JsonValue::Object(m)
-            } else if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) {
+            } else if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) {
                 // Keep exact integer JSON numbers (e.g., 42 instead of 42.0) when safe, matching JS.
                 let as_i64 = *f as i64;
                 if (as_i64 as f64) == *f {
