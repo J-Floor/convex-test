@@ -7,14 +7,12 @@ import {
   ApiFromModules,
   DataModelFromSchemaDefinition,
   DefaultFunctionArgs,
-  DocumentByName,
   FilterApi,
   FunctionReference,
   FunctionReference_future,
   FunctionReturnType,
   GenericActionCtx,
   GenericDataModel,
-  GenericDocument,
   GenericMutationCtx,
   GenericQueryCtx,
   GenericSchema,
@@ -28,7 +26,6 @@ import {
   RegisteredQuery,
   RequestMetadata,
   SchemaDefinition,
-  SystemDataModel,
   UserIdentity,
   actionGeneric,
   anyApi,
@@ -49,107 +46,70 @@ import {
   GenericId,
   JSONValue,
   Value,
-  compareValues,
   convexToJson,
-  getConvexSize,
-  getDocumentSize,
   jsonToConvex,
 } from "convex/values";
-import {
-  TransactionMetricsTracker,
-  TransactionMetrics,
-} from "./transactionMetrics.js";
+import type { TransactionMetrics } from "./transactionMetrics.js";
 
-// Real Convex IDs are 32 characters. IDs may exceed this length for very long
-// table names or large numbers of documents, but this is the typical target.
-const TYPICAL_CONVEX_ID_LENGTH = 32;
-const MAX_SEARCH_CANDIDATE_REVISIONS = 1024;
+type RustConvexCall = (op: string, payloadJson: string) => string;
 
-// Matches MAX_USER_SIZE in the Convex backend: a document, including its
-// system fields, may be at most 1 MiB.
-const MAX_DOCUMENT_SIZE = 1 << 20;
+type RustEnvelope<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { name: string; message: string } };
 
-function checkDocumentSize(tableName: string, document: StoredDocument) {
-  // System tables such as `_scheduled_functions` have their own limits.
-  if (tableName.startsWith("_")) {
-    return;
-  }
-  const size = getDocumentSize(document);
-  if (size > MAX_DOCUMENT_SIZE) {
+function callRust<T = unknown>(
+  op: string,
+  payload: Record<string, unknown>,
+): T {
+  const fn = (globalThis as { __ttConvexCall?: RustConvexCall }).__ttConvexCall;
+  if (typeof fn !== "function") {
     throw new Error(
-      `Value is too large (${size} bytes > maximum size ${MAX_DOCUMENT_SIZE} bytes)`,
+      `convex-test native Rust engine binding \`globalThis.__ttConvexCall\` is missing (op: "${op}"). ` +
+        `Ensure the Rust test runtime (convex-test-core) is loaded.`,
     );
   }
+  const raw = fn(op, JSON.stringify(payload));
+  const envelope = JSON.parse(raw) as RustEnvelope<T>;
+  if (!envelope.ok) {
+    const err = new Error(envelope.error.message);
+    if (envelope.error.name && envelope.error.name !== "Error") {
+      err.name = envelope.error.name;
+    }
+    throw err;
+  }
+  return envelope.value;
 }
 
-type FilterJson =
-  { $eq: [FilterJson, FilterJson] } | { $field: string } | JSONValue;
+const instanceCleanupRegistry =
+  typeof FinalizationRegistry !== "undefined"
+    ? new FinalizationRegistry<number>((handleId) => {
+        const fn = (globalThis as { __ttConvexCall?: RustConvexCall })
+          .__ttConvexCall;
+        if (typeof fn === "function") {
+          try {
+            fn("destroyInstance", JSON.stringify({ handleId }));
+          } catch {
+            // Ignore cleanup errors during runtime teardown.
+          }
+        }
+      })
+    : null;
 
-type QueryOperator = { filter: FilterJson } | { limit: number };
-type Source =
-  | { type: "FullTableScan"; tableName: string; order: "asc" | "desc" | null }
-  | {
-      type: "IndexRange";
-      indexName: string;
-      range: ReadonlyArray<SerializedRangeExpression>;
-      order: "asc" | "desc" | null;
-    }
-  | {
-      type: "Search";
-      indexName: string;
-      filters: ReadonlyArray<SerializedSearchFilter>;
-    };
-
-type SerializedQuery = {
-  source: Source;
-  operators: Array<QueryOperator>;
-};
-
-type SerializedRangeExpression = {
-  type: "Eq" | "Gt" | "Gte" | "Lt" | "Lte";
-  fieldPath: string;
-  value: JSONValue;
-};
-
-type SerializedSearchFilter =
-  | {
-      type: "Search";
-      fieldPath: string;
-      value: string;
-    }
-  | {
-      type: "Eq";
-      fieldPath: string;
-      value: JSONValue;
-    };
-
-type ScheduledFunction = DocumentByName<
-  SystemDataModel,
-  "_scheduled_functions"
->;
-
-type StoredDocument = GenericDocument & {
-  _id: DocumentId;
-  _creationTime: number;
-};
-
-type Index = {
-  indexDescriptor: string;
-  fields: string[];
-};
-
-type VectorIndex = {
-  indexDescriptor: string;
-  vectorField: string;
-  dimensions: number;
-  filterFields: string[];
-};
-
-type QueryId = number;
-
-type TableName = string;
-
-type DocumentId = GenericId<TableName>;
+function exportSchemaForRust(
+  schema: SchemaDefinition<GenericSchema, boolean> | null,
+) {
+  if (schema === null) {
+    return null;
+  }
+  const tables: Record<string, unknown> = {};
+  for (const [name, tableSchema] of Object.entries(schema.tables)) {
+    tables[name] = (tableSchema as any).export();
+  }
+  return {
+    schemaValidation: (schema as any).schemaValidation,
+    tables,
+  };
+}
 
 const ROOT_COMPONENT_PATH = "";
 
@@ -182,802 +142,6 @@ class NestedLock {
 const nestedTxStorage = new AsyncLocalStorage<NestedLock>();
 const authStorage = new AsyncLocalStorage<AuthFake>();
 const convexGlobalStorage = new AsyncLocalStorage<ConvexGlobal>();
-
-class DatabaseFake {
-  private _componentPath: string;
-  private _documents: Record<DocumentId, StoredDocument> = {};
-  // Ids of committed documents, grouped by table name, so queries only
-  // visit documents in the table they read from. Kept in sync with
-  // `_documents` in `commit`.
-  private _tableIds: Map<string, Set<DocumentId>> = new Map();
-  private _storage: Record<DocumentId, Blob> = {};
-  private _nextQueryId: QueryId = 1;
-  private _nextDocId: number = 10000;
-  private _lastCreationTime: number = 0;
-  private _queryResults: Record<QueryId, Iterator<GenericDocument>> = {};
-  // Pending writes for each level of transaction nesting.
-  // Whenever a child mutation begins, a new level is created for all
-  // components.
-  // - When a mutation performs updates, they are staged in the last
-  //   level of writes for the mutation's component.
-  // - When a child mutation commits, the writes are merged up one level.
-  // - When the top-level mutation commits, the writes are applied to the
-  //   database.
-  // - When a mutation is rolled back, last level of writes is discarded.
-  private _writes: Array<Record<DocumentId, StoredDocument | null>> = [];
-  // Files stored at each level of `_writes`, staged the same way so a
-  // rolled-back mutation's files are discarded along with their `_storage`
-  // documents.
-  private _pendingFiles: Array<Map<DocumentId, Blob>> = [];
-
-  private _schema: {
-    schemaValidation: boolean;
-    tables: Map<
-      string,
-      {
-        indexes: Index[];
-        vectorIndexes: VectorIndex[];
-        documentType: ValidatorJSON;
-      }
-    >;
-  } | null;
-
-  constructor(
-    schema: SchemaDefinition<GenericSchema, boolean> | null,
-    componentPath: string,
-  ) {
-    this._schema =
-      schema === null
-        ? null
-        : {
-            schemaValidation: (schema as any).schemaValidation,
-            tables: new Map(
-              Object.entries(schema.tables).map(([name, tableSchema]) => [
-                name,
-                (tableSchema as any).export(),
-              ]),
-            ),
-          };
-    this._componentPath = componentPath;
-
-    this.validateSchema();
-  }
-
-  // Called by TransactionManager.begin.
-  startTransaction() {
-    this._writes.push({});
-    this._pendingFiles.push(new Map());
-  }
-
-  get<Table extends TableName>(
-    tableName: Table | undefined,
-    id: GenericId<Table>,
-  ) {
-    this._validateId(tableName, id);
-
-    for (let i = this._writes.length - 1; i >= 0; i--) {
-      const write = this._writes[i][id];
-      if (write !== undefined) {
-        return write;
-      }
-    }
-
-    return this._documents[id] ?? null;
-  }
-
-  // Note that this is not the format the real backend
-  // uses for IDs.
-  private _generateId<TableName extends string>(
-    table: TableName,
-  ): GenericId<TableName> {
-    const counterPadLen = TYPICAL_CONVEX_ID_LENGTH - table.length;
-    const counter = this._nextDocId.toString().padStart(counterPadLen, "0");
-    const id = counter + table;
-    this._nextDocId += 1;
-    return id as GenericId<TableName>;
-  }
-
-  storeFile(storageId: GenericId<"_storage">, blob: Blob) {
-    if (this._pendingFiles.length === 0) {
-      throw new Error(`File stored outside of transaction ${storageId}`);
-    }
-    this._pendingFiles[this._pendingFiles.length - 1].set(storageId, blob);
-  }
-
-  getFile(storageId: GenericId<"_storage">) {
-    if (this.get("_storage", storageId) === null) {
-      return null;
-    }
-    return this._pendingFile(storageId) ?? this._storage[storageId];
-  }
-
-  // Whether the file was stored by the current transaction.
-  isPendingFile(storageId: GenericId<"_storage">) {
-    return this._pendingFile(storageId) !== undefined;
-  }
-
-  private _pendingFile(storageId: GenericId<"_storage">) {
-    for (let i = this._pendingFiles.length - 1; i >= 0; i--) {
-      const file = this._pendingFiles[i].get(storageId);
-      if (file !== undefined) {
-        return file;
-      }
-    }
-    return undefined;
-  }
-
-  private _addWrite(id: DocumentId, newValue: StoredDocument | null) {
-    if (this._writes.length === 0) {
-      throw new Error(`Write outside of transaction ${id}`);
-    }
-    this._writes[this._writes.length - 1][id] = newValue;
-  }
-
-  insert<Table extends TableName>(table: Table, value: any) {
-    this._validate(table, value);
-    const _id = this._generateId(table);
-    const now = Date.now();
-    const _creationTime =
-      now <= this._lastCreationTime ? this._lastCreationTime + 0.001 : now;
-    const document = { ...value, _id, _creationTime };
-    checkDocumentSize(table, document);
-    this._lastCreationTime = _creationTime;
-    this._addWrite(_id, document);
-    return _id;
-  }
-
-  patch<Table extends TableName>(
-    tableName: Table | undefined,
-    id: GenericId<Table>,
-    value: Record<string, any>,
-  ) {
-    this._validateId(tableName, id);
-
-    if (typeof value !== "object") {
-      throw new Error(
-        `Invalid argument \`value\` in \`db.patch\`, expected object but got '${typeof value}': ${value as any}`,
-      );
-    }
-
-    const document = this.get(tableName, id);
-    if (document === null) {
-      throw new Error(`Patch on non-existent document with ID "${id}"`);
-    }
-    const { _id, _creationTime, ...fields } = document;
-    if (value._id !== undefined && value._id !== _id) {
-      throw new Error(
-        `Provided \`_id\` field value "${value._id}" ` +
-          `does not match the document ID "${_id}"`,
-      );
-    }
-    if (
-      value._creationTime !== undefined &&
-      value._creationTime !== _creationTime
-    ) {
-      throw new Error(
-        `Provided \`_creationTime\` field value ${value._creationTime} ` +
-          `does not match the document's creation time ${_creationTime}`,
-      );
-    }
-    delete value["_id"];
-    delete value["_creationTime"];
-    const convexValue: any = {};
-    for (const [key, v] of Object.entries(value)) {
-      convexValue[key] = evaluateValue(v);
-    }
-    const merged = { ...fields, ...convexValue };
-    const table = tableNameFromId(_id)!;
-    this._validate(table, merged);
-    const patched = { _id, _creationTime, ...merged };
-    checkDocumentSize(table, patched);
-    this._addWrite(id, patched);
-  }
-
-  replace<Table extends TableName>(
-    tableName: Table | undefined,
-    id: DocumentId,
-    value: Record<string, any>,
-  ) {
-    this._validateId(tableName, id);
-
-    if (typeof value !== "object") {
-      throw new Error(
-        `Invalid argument \`value\` in \`db.replace\`, expected object but got '${typeof value}': ${value as any}`,
-      );
-    }
-
-    const document = this.get(tableName, id);
-    if (document === null) {
-      throw new Error(`Replace on non-existent document with ID "${id}"`);
-    }
-    if (value._id !== undefined && value._id !== document._id) {
-      throw new Error(
-        `Provided \`_id\` field value "${value._id}" ` +
-          `does not match the document ID "${document._id}"`,
-      );
-    }
-    if (
-      value._creationTime !== undefined &&
-      value._creationTime !== document._creationTime
-    ) {
-      throw new Error(
-        `Provided \`_creationTime\` field value ${value._creationTime} ` +
-          `does not match the document's creation time ${document._creationTime}`,
-      );
-    }
-    delete value["_id"];
-    delete value["_creationTime"];
-    const convexValue: any = {};
-    for (const [key, v] of Object.entries(value)) {
-      convexValue[key] = evaluateValue(v);
-    }
-    const table = tableNameFromId(document._id)!;
-    this._validate(table, convexValue);
-    const replacement = {
-      ...convexValue,
-      _id: document._id,
-      _creationTime: document._creationTime,
-    };
-    checkDocumentSize(table, replacement);
-    this._addWrite(id, replacement);
-  }
-
-  delete<Table extends TableName>(
-    tableName: Table | undefined,
-    id: GenericId<Table>,
-  ) {
-    this._validateId(tableName, id);
-
-    const document = this.get(tableName, id);
-    if (document === null) {
-      throw new Error("Delete on non-existent doc");
-    }
-    this._addWrite(id, null);
-  }
-
-  private _validateId(
-    expectedTableName: unknown,
-    id: unknown,
-  ): asserts id is DocumentId {
-    if (typeof id !== "string") {
-      throw new Error(
-        `Invalid argument \`id\`, expected string but got '${typeof id}': ${id as any}`,
-      );
-    }
-
-    if (expectedTableName === undefined) {
-      return;
-    }
-
-    if (typeof expectedTableName !== "string") {
-      throw new Error(
-        `Invalid argument \`tableName\`, expected string but got '${typeof expectedTableName}': ${expectedTableName as any}`,
-      );
-    }
-
-    const actualTableName = tableNameFromId(id);
-    if (actualTableName === null) {
-      throw new Error(
-        `Invalid argument \`id\`, expected ID value but got '${id}'`,
-      );
-    }
-
-    if (actualTableName !== expectedTableName) {
-      throw new Error(
-        `Invalid argument \`id\`, expected ID in table '${expectedTableName}' but got ID in table '${actualTableName}'`,
-      );
-    }
-  }
-
-  commit(commitTs: bigint | null = null) {
-    const lastWrites = this._writes.pop();
-    if (!lastWrites) {
-      throw new Error("Transaction already committed or rolled back");
-    }
-    for (const [id, write] of Object.entries(lastWrites)) {
-      const _id = id as DocumentId;
-      if (this._writes.length === 0) {
-        const tableName = tableNameFromId(_id)!;
-        if (write === null) {
-          delete this._documents[_id];
-          delete this._storage[_id];
-          this._tableIds.get(tableName)?.delete(_id);
-        } else {
-          this._documents[_id] =
-            commitTs === null ? write : resolveCommittedValues(write, commitTs);
-          let tableIds = this._tableIds.get(tableName);
-          if (tableIds === undefined) {
-            tableIds = new Set();
-            this._tableIds.set(tableName, tableIds);
-          }
-          tableIds.add(_id);
-        }
-      } else {
-        this._addWrite(_id, write);
-      }
-    }
-    const lastFiles = this._pendingFiles.pop()!;
-    for (const [id, file] of lastFiles) {
-      // Drop files whose `_storage` document was deleted before commit.
-      if (this.get("_storage", id as GenericId<"_storage">) === null) {
-        continue;
-      }
-      if (this._pendingFiles.length === 0) {
-        this._storage[id] = file;
-      } else {
-        this.storeFile(id as GenericId<"_storage">, file);
-      }
-    }
-  }
-
-  rollbackWrites() {
-    if (this._writes.length === 0) {
-      throw new Error("Transaction already committed or rolled back");
-    }
-    this._writes.pop();
-    this._pendingFiles.pop();
-  }
-
-  // Temporarily hide all pending writes so reads only see committed state.
-  stashWrites(): Array<Record<DocumentId, StoredDocument | null>> {
-    const stashed = this._writes;
-    this._writes = [];
-    return stashed;
-  }
-
-  restoreWrites(stashed: Array<Record<DocumentId, StoredDocument | null>>) {
-    this._writes = stashed;
-  }
-
-  _validate(tableName: string, doc: GenericDocument) {
-    if (this._schema === null || !this._schema.schemaValidation) {
-      return;
-    }
-    const validator = this._schema.tables.get(tableName)?.documentType;
-    if (validator === undefined) {
-      return;
-    }
-    // Validate the pre-commit view, like the backend does, so an unresolved
-    // commit timestamp is checked as the int64 it will become.
-    validateValidator(validator, resolvePendingValues(doc));
-  }
-
-  startQuery(query: SerializedQuery) {
-    const id = this._nextQueryId;
-    const results = this._evaluateQuery(query);
-    this._queryResults[id] = results;
-    this._nextQueryId += 1;
-    return id;
-  }
-
-  queryNext(queryId: QueryId) {
-    const results = this._queryResults[queryId];
-    if (results === undefined) {
-      throw new Error("Bad queryId");
-    }
-    const { value, done } = results.next();
-    if (done) {
-      return { value: null, done: true };
-    } else {
-      return { value, done: false };
-    }
-  }
-
-  private _encodeCursor(doc: GenericDocument, fieldPaths: string[]): string {
-    const keys = fieldPaths.map((fp) => evaluateFieldPath(fp, doc));
-    // null sentinel in the array = undefined field value.
-    // Everything else is JSON.stringify(convexToJson(k)) producing a string,
-    // so null vs string is unambiguous on decode.
-    return JSON.stringify(
-      keys.map((k) =>
-        k === undefined ? null : JSON.stringify(convexToJson(k)),
-      ),
-    );
-  }
-
-  private _docIsAfterCursor(
-    doc: GenericDocument,
-    cursorKeys: any[],
-    fieldPaths: string[],
-    order: "asc" | "desc",
-  ): number {
-    const orderMultiplier = order === "asc" ? 1 : -1;
-    for (let i = 0; i < fieldPaths.length; i++) {
-      const docVal = evaluateFieldPath(fieldPaths[i], doc);
-      const cursorVal = cursorKeys[i];
-      const cmp = compareValues(docVal, cursorVal);
-      if (cmp !== 0) return cmp * orderMultiplier;
-    }
-    return 0;
-  }
-
-  paginate({
-    query,
-    cursor,
-    endCursor,
-    pageSize,
-    maximumRowsRead,
-    maximumBytesRead,
-    onRead,
-  }: {
-    query: SerializedQuery;
-    cursor: string | null;
-    endCursor?: string | null;
-    pageSize: number;
-    maximumRowsRead?: number | null;
-    maximumBytesRead?: number | null;
-    onRead: (doc: GenericDocument) => void;
-  }) {
-    const { sortedDocs, filterFn, fieldPathsToSortBy, order } =
-      this._resolveQuerySource(query);
-
-    // Always include _id in sort key fields for uniqueness
-    const cursorFields = fieldPathsToSortBy.includes("_id")
-      ? fieldPathsToSortBy
-      : [...fieldPathsToSortBy, "_id"];
-
-    const parseCursor = (c: string | null | undefined) => {
-      if (!c) return null;
-      // null = undefined field; strings are JSON.stringify(convexToJson(v))
-      return (JSON.parse(c) as any[]).map((k) =>
-        k === null ? undefined : jsonToConvex(JSON.parse(k)),
-      );
-    };
-
-    const cursorKeys = cursor !== "_end_cursor" ? parseCursor(cursor) : null;
-    // _end_cursor as endCursor means "to the end of the range" — no boundary
-    const hasEndBoundary = !!endCursor && endCursor !== "_end_cursor";
-    const endCursorKeys = hasEndBoundary ? parseCursor(endCursor) : null;
-
-    const page: GenericDocument[] = [];
-    // null cursor = start of range
-    let isInPage = cursor === null;
-    let isDone = false;
-    let continueCursor: string = "_end_cursor";
-    let splitCursor: string | null = null;
-    let pageStatus: "SplitRecommended" | "SplitRequired" | null = null;
-    let rowsRead = 0;
-    let bytesRead = 0;
-    let stoppedAtLimit = false;
-    const readDocCursors: string[] = [];
-
-    for (let i = 0; i < sortedDocs.length; i++) {
-      const doc = sortedDocs[i];
-      const isLastDoc = i === sortedDocs.length - 1;
-
-      if (!isInPage) {
-        if (cursor === "_end_cursor") {
-          // Past the end — no doc is after the end cursor
-          continue;
-        } else if (cursorKeys) {
-          // Sort-key-based cursor: skip docs at or before cursor position
-          if (
-            this._docIsAfterCursor(doc, cursorKeys, cursorFields, order) > 0
-          ) {
-            isInPage = true;
-          } else {
-            continue;
-          }
-        }
-      }
-
-      checkSearchCandidateLimit(query.source, rowsRead);
-
-      // endCursor: stop when we reach or pass this position (inclusive boundary)
-      if (hasEndBoundary && endCursorKeys) {
-        const cmp = this._docIsAfterCursor(
-          doc,
-          endCursorKeys,
-          cursorFields,
-          order,
-        );
-        if (cmp >= 0) {
-          // At or past end cursor — include this doc if exactly at cursor, then stop
-          if (cmp === 0) {
-            onRead(doc);
-            rowsRead += 1;
-            readDocCursors.push(this._encodeCursor(doc, cursorFields));
-            if (filterFn(doc)) {
-              page.push(doc);
-            }
-            continueCursor = this._encodeCursor(doc, cursorFields);
-          }
-          break;
-        }
-      }
-
-      onRead(doc);
-      rowsRead += 1;
-      bytesRead += getDocumentSize(doc);
-      readDocCursors.push(this._encodeCursor(doc, cursorFields));
-
-      // Like the backend, read the complete interval when an end cursor is
-      // supplied. Transaction limits still apply through onRead above.
-      let hitLimit = false;
-      if (!endCursor && maximumRowsRead && rowsRead >= maximumRowsRead) {
-        hitLimit = true;
-      }
-      if (!endCursor && maximumBytesRead && bytesRead >= maximumBytesRead) {
-        hitLimit = true;
-      }
-
-      if (filterFn(doc)) {
-        page.push(doc);
-      }
-
-      if (hitLimit) {
-        pageStatus = "SplitRequired";
-        continueCursor = this._encodeCursor(doc, cursorFields);
-        stoppedAtLimit = true;
-        break;
-      }
-
-      if (!endCursor && page.length >= pageSize) {
-        stoppedAtLimit = true;
-        if (isLastDoc) {
-          // No more docs — don't set continueCursor so isDone becomes true
-        } else {
-          continueCursor = this._encodeCursor(doc, cursorFields);
-        }
-        break;
-      }
-    }
-
-    // Exhausting the source (including an endCursor-bounded range) requires
-    // another read. Like streaming queries, check the cap before exhaustion.
-    if (!stoppedAtLimit) {
-      checkSearchCandidateLimit(query.source, rowsRead);
-    }
-
-    if (continueCursor === "_end_cursor") {
-      isDone = true;
-    }
-
-    // Compute splitCursor at midpoint when limits are hit
-    if (pageStatus === "SplitRequired" && readDocCursors.length >= 2) {
-      const midIdx = Math.floor((readDocCursors.length - 1) / 2);
-      splitCursor = readDocCursors[midIdx];
-    } else if (
-      pageStatus === null &&
-      rowsRead > pageSize + 1 &&
-      readDocCursors.length >= 2
-    ) {
-      // Recommend split when we had to scan significantly more rows than pageSize
-      pageStatus = "SplitRecommended";
-      const midIdx = Math.floor((readDocCursors.length - 1) / 2);
-      splitCursor = readDocCursors[midIdx];
-    }
-
-    return {
-      page,
-      isDone,
-      continueCursor,
-      splitCursor,
-      pageStatus,
-    };
-  }
-
-  private _iterateDocs(
-    tableName: string,
-    callback: (doc: GenericDocument) => void,
-  ) {
-    const isInTable = (id: string) => tableNameFromId(id) === tableName;
-    const ids = new Set<string>(this._tableIds.get(tableName));
-    for (let i = 0; i < this._writes.length; i++) {
-      for (const id of Object.keys(this._writes[i]).filter(isInTable)) {
-        ids.add(id);
-      }
-    }
-    for (const id of ids) {
-      const document = this.get(tableName, id as DocumentId);
-      if (document !== null) {
-        callback(document);
-      }
-    }
-  }
-
-  /**
-   * Resolves the query source: loads documents matching the source (table scan,
-   * index range, or search), sorts them, and returns along with the compiled
-   * operator filter function. This separates "rows entering the pipeline"
-   * (sortedDocs) from "rows exiting" (after filterFn), which is needed for
-   * maximumRowsRead tracking in paginate().
-   */
-  private _resolveQuerySource(query: SerializedQuery): {
-    sortedDocs: GenericDocument[];
-    filterFn: (doc: GenericDocument) => boolean;
-    limit: number | null;
-    fieldPathsToSortBy: string[];
-    order: "asc" | "desc";
-  } {
-    const source = query.source;
-    const results: GenericDocument[] = [];
-    let fieldPathsToSortBy: string[];
-    let order: "asc" | "desc";
-    switch (source.type) {
-      case "FullTableScan": {
-        const tableName = source.tableName;
-        this._iterateDocs(tableName, (doc) => {
-          results.push(doc);
-        });
-        order = source.order ?? "asc";
-        fieldPathsToSortBy = ["_creationTime"];
-
-        break;
-      }
-      case "IndexRange": {
-        const [tableName, indexName] = source.indexName.split(".");
-        order = source.order ?? "asc";
-        let fields;
-        if (indexName === "by_creation_time") {
-          fields = ["_creationTime", "_id"];
-        } else if (indexName === "by_id") {
-          fields = ["_id"];
-        } else {
-          const indexes = this._schema?.tables.get(tableName)?.indexes;
-          const index = indexes?.find(
-            ({ indexDescriptor }: { indexDescriptor: string }) =>
-              indexDescriptor === indexName,
-          );
-          if (index === undefined) {
-            throw new Error(
-              `Cannot use index "${indexName}" for table "${tableName}" because ` +
-                `it is not declared in the schema.`,
-            );
-          }
-          fields = index.fields.concat(["_creationTime", "_id"]);
-        }
-        fieldPathsToSortBy = fields;
-
-        validateIndexRangeExpression(source, fields);
-
-        this._iterateDocs(tableName, (doc) => {
-          if (
-            source.range.every((filter) => evaluateRangeFilter(doc, filter))
-          ) {
-            results.push(doc);
-          }
-        });
-        break;
-      }
-      case "Search": {
-        const [tableName] = source.indexName.split(".");
-        this._iterateDocs(tableName, (doc) => {
-          if (
-            source.filters.every((filter) => evaluateSearchFilter(doc, filter))
-          ) {
-            results.push(doc);
-          }
-        });
-        fieldPathsToSortBy = [];
-        order = "asc";
-        break;
-      }
-    }
-
-    const filters = query.operators
-      .filter(
-        (operator): operator is { filter: FilterJson } => "filter" in operator,
-      )
-      .map((operator) => operator.filter);
-
-    const limit =
-      query.operators.filter(
-        (operator): operator is { limit: number } => "limit" in operator,
-      )[0] ?? null;
-
-    results.sort((a, b) => {
-      const orderMultiplier = order === "asc" ? 1 : -1;
-      let v = 0;
-      for (const fp of fieldPathsToSortBy) {
-        v = compareValues(evaluateFieldPath(fp, a), evaluateFieldPath(fp, b));
-        if (v !== 0) {
-          return v * orderMultiplier;
-        }
-      }
-      return v * orderMultiplier;
-    });
-
-    const filterFn = (doc: GenericDocument) =>
-      filters.every((f) => evaluateFilter(doc, f));
-
-    return {
-      sortedDocs: results,
-      filterFn,
-      limit: limit?.limit ?? null,
-      fieldPathsToSortBy,
-      order,
-    };
-  }
-
-  private _evaluateQuery(query: SerializedQuery): Iterator<GenericDocument> {
-    const { sortedDocs, filterFn, limit } = this._resolveQuerySource(query);
-    // Snapshot the source above, but consume candidates lazily so take() and
-    // early exits from iteration don't scan past the search limit.
-    return (function* () {
-      let scanned = 0;
-      let returned = 0;
-      while (limit === null || returned < limit) {
-        // Like the backend, check before testing for exhaustion and before
-        // applying post-search filters. Search index equality filters have
-        // already been applied by _resolveQuerySource().
-        checkSearchCandidateLimit(query.source, scanned);
-        if (scanned === sortedDocs.length) return;
-        const doc = sortedDocs[scanned++];
-        if (filterFn(doc)) {
-          returned++;
-          yield doc;
-        }
-      }
-    })();
-  }
-
-  vectorSearch(
-    tableAndIndexName: string,
-    vector: number[],
-    expressions: SerializedRangeExpression[],
-    limit: number,
-  ) {
-    const results: GenericDocument[] = [];
-    const [tableName, indexName] = tableAndIndexName.split(".");
-    this._iterateDocs(tableName, (doc) => {
-      if (expressions.every((filter) => evaluateFilter(doc, filter))) {
-        results.push(doc);
-      }
-    });
-    const vectorIndexes = this._schema?.tables.get(tableName)?.vectorIndexes;
-    const vectorIndex = vectorIndexes?.find(
-      ({ indexDescriptor }: { indexDescriptor: string }) =>
-        indexDescriptor === indexName,
-    );
-    if (vectorIndex === undefined) {
-      throw new Error(
-        `Cannot use vector index "${indexName}" for table "${tableName}" because ` +
-          `it is not declared in the schema.`,
-      );
-    }
-    const { vectorField } = vectorIndex;
-    const idsAndScores = results.map((doc) => {
-      const score = cosineSimilarity(vector, doc[vectorField] as number[]);
-      return { _id: doc._id, _score: score };
-    });
-    idsAndScores.sort((a, b) => b._score - a._score);
-    return idsAndScores.slice(0, limit);
-  }
-
-  validateSchema() {
-    this._schema?.tables.forEach((table, tableName) => {
-      if (!isValidIdentifier(tableName)) {
-        throw new Error(
-          `Table names must be valid identifiers, got "${tableName}"`,
-        );
-      }
-
-      validateFieldNames(table.documentType);
-      validateValidatorDefinition(table.documentType);
-
-      table.indexes.forEach(({ indexDescriptor }) => {
-        if (!isValidIdentifier(indexDescriptor)) {
-          throw new Error(
-            `Index names must be valid identifiers, got "${indexDescriptor}"`,
-          );
-        }
-      });
-    });
-  }
-
-  get componentPath() {
-    return this._componentPath;
-  }
-}
-
-function tableNameFromId(id: string) {
-  const match = id.match(/^[0-9]+/);
-  if (!match || match[0].length === id.length) {
-    return null;
-  }
-  return id.slice(match[0].length);
-}
 
 // Reverses `serializeConvexErrorData` from `convex/server/impl/registration_impl`,
 // which `invokeFunction` applies to every ConvexError thrown from a Convex
@@ -1016,334 +180,37 @@ function isSimpleObject(value: unknown) {
   return isObject && isSimple;
 }
 
-// Commit timestamp placeholders are resolved to `i64::MAX` before commit.
-const MAX_COMMIT_TS = 2n ** 63n - 1n;
-
-function hasPendingValues(value: Value): boolean {
-  if (value instanceof CommitTsPlaceholder) {
-    return true;
+function valueToValidationJson(value: unknown): unknown {
+  if (value === undefined) {
+    return { $undefined: null };
   }
-  if (Array.isArray(value)) {
-    return value.some(hasPendingValues);
-  }
-  if (value !== null && value !== undefined && isSimpleObject(value)) {
-    return Object.values(value).some(hasPendingValues);
-  }
-  return false;
-}
-
-// The value as the transaction sees it before committing.
-function resolvePendingValues(value: Value): Value {
-  return substituteCommitTs(value, MAX_COMMIT_TS);
-}
-
-// The value as it is committed.
-function resolveCommittedValues<T extends Value>(
-  value: T,
-  commitTs: bigint,
-): T {
-  return substituteCommitTs(value, commitTs);
-}
-
-function substituteCommitTs<T extends Value>(value: T, commitTs: bigint): T {
-  if (!hasPendingValues(value)) {
+  if (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
     return value;
   }
+  if (typeof value === "number" || typeof value === "bigint") {
+    return convexToJson(value);
+  }
   if (value instanceof CommitTsPlaceholder) {
-    return commitTs as T;
+    return { $commitTs: null };
+  }
+  if (value instanceof ArrayBuffer) {
+    return convexToJson(value);
   }
   if (Array.isArray(value)) {
-    return value.map((v) => substituteCommitTs(v, commitTs)) as T;
+    return value.map(valueToValidationJson);
   }
-  return Object.fromEntries(
-    Object.entries(value as object).map(([k, v]) => [
-      k,
-      substituteCommitTs(v, commitTs),
-    ]),
-  ) as T;
-}
-
-function evaluateFieldPath(fieldPath: string, document: any) {
-  const pathParts = fieldPath.split(".");
-  let result: Value | undefined = document;
-  for (const p of pathParts) {
-    result =
-      result !== undefined && result !== null && isSimpleObject(result)
-        ? (result as any)[p]
-        : undefined;
-  }
-  return result === undefined ? undefined : resolvePendingValues(result);
-}
-
-function evaluateFilter(
-  document: GenericDocument,
-  filter: any,
-): Value | undefined {
-  if (filter.$eq !== undefined) {
-    return (
-      compareValues(
-        evaluateFilter(document, filter.$eq[0]),
-        evaluateFilter(document, filter.$eq[1]),
-      ) === 0
-    );
-  }
-  if (filter.$neq !== undefined) {
-    return (
-      compareValues(
-        evaluateFilter(document, filter.$neq[0]),
-        evaluateFilter(document, filter.$neq[1]),
-      ) !== 0
-    );
-  }
-  if (filter.$and !== undefined) {
-    return filter.$and.every((child: any) => evaluateFilter(document, child));
-  }
-  if (filter.$or !== undefined) {
-    return filter.$or.some((child: any) => evaluateFilter(document, child));
-  }
-  if (filter.$not !== undefined) {
-    return !evaluateFilter(document, filter.$not);
-  }
-  if (filter.$gt !== undefined) {
-    return (
-      evaluateFilter(document, filter.$gt[0])! >
-      evaluateFilter(document, filter.$gt[1])!
-    );
-  }
-  if (filter.$gte !== undefined) {
-    return (
-      evaluateFilter(document, filter.$gte[0])! >=
-      evaluateFilter(document, filter.$gte[1])!
-    );
-  }
-  if (filter.$lt !== undefined) {
-    return (
-      evaluateFilter(document, filter.$lt[0])! <
-      evaluateFilter(document, filter.$lt[1])!
-    );
-  }
-  if (filter.$lte !== undefined) {
-    return (
-      evaluateFilter(document, filter.$lte[0])! <=
-      evaluateFilter(document, filter.$lte[1])!
-    );
-  }
-  if (filter.$add !== undefined) {
-    return (
-      (evaluateFilter(document, filter.$add[0]) as number) +
-      (evaluateFilter(document, filter.$add[1]) as number)
-    );
-  }
-  if (filter.$sub !== undefined) {
-    return (
-      (evaluateFilter(document, filter.$sub[0]) as number) -
-      (evaluateFilter(document, filter.$sub[1]) as number)
-    );
-  }
-  if (filter.$mul !== undefined) {
-    return (
-      (evaluateFilter(document, filter.$mul[0]) as number) *
-      (evaluateFilter(document, filter.$mul[1]) as number)
-    );
-  }
-  if (filter.$div !== undefined) {
-    return (
-      (evaluateFilter(document, filter.$div[0]) as number) /
-      (evaluateFilter(document, filter.$div[1]) as number)
-    );
-  }
-  if (filter.$mod !== undefined) {
-    return (
-      (evaluateFilter(document, filter.$mod[0]) as number) %
-      (evaluateFilter(document, filter.$mod[1]) as number)
-    );
-  }
-  if (filter.$field !== undefined) {
-    return evaluateFieldPath(filter.$field, document);
-  }
-  if (filter.$literal !== undefined) {
-    return evaluateQueryValue(filter.$literal);
-  }
-  throw new Error(`not implemented: ${JSON.stringify(filter)}`);
-}
-
-function evaluateRangeFilter(
-  document: GenericDocument,
-  expr: SerializedRangeExpression,
-) {
-  const result = evaluateFieldPath(expr.fieldPath, document);
-  const value = evaluateQueryValue(expr.value);
-  switch (expr.type) {
-    case "Eq":
-      return compareValues(result, value) === 0;
-    case "Gt":
-      return compareValues(result, value) > 0;
-    case "Gte":
-      return compareValues(result, value) >= 0;
-    case "Lt":
-      return compareValues(result, value) < 0;
-    case "Lte":
-      return compareValues(result, value) <= 0;
-  }
-}
-
-// A value used as a written field.
-function evaluateValue(value: JSONValue) {
-  if (typeof value === "object" && value !== null && "$undefined" in value) {
-    return undefined;
-  }
-  return jsonToConvex(value);
-}
-
-// A value used as a query bound or literal.
-function evaluateQueryValue(value: JSONValue) {
-  const evaluatedValue = evaluateValue(value);
-  return evaluatedValue === undefined
-    ? undefined
-    : resolvePendingValues(evaluatedValue);
-}
-
-function checkSearchCandidateLimit(source: Source, scanned: number) {
-  if (source.type === "Search" && scanned >= MAX_SEARCH_CANDIDATE_REVISIONS) {
-    throw new Error(
-      `Search query scanned too many documents (fetched ${MAX_SEARCH_CANDIDATE_REVISIONS}). ` +
-        "Consider using a smaller limit, paginating the query, or using a filter " +
-        "field to limit the number of documents pulled from the search index.",
-    );
-  }
-}
-
-function evaluateSearchFilter(
-  document: GenericDocument,
-  filter: SerializedSearchFilter,
-) {
-  const result = evaluateFieldPath(filter.fieldPath, document);
-  switch (filter.type) {
-    case "Eq":
-      return compareValues(result, evaluateQueryValue(filter.value)) === 0;
-    case "Search": {
-      if (typeof result !== "string") {
-        return false;
-      }
-      const queryTerms = filter.value
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((term) => term.length > 0);
-      const documentWords = result
-        .split(/\s+/)
-        .map((word) => word.toLowerCase());
-      return queryTerms.some((queryTerm) =>
-        documentWords.some((word) => word.startsWith(queryTerm)),
-      );
+  if (typeof value === "object" && isSimpleObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = valueToValidationJson(v);
     }
+    return out;
   }
-}
-
-function cosineSimilarity(vecA: number[], vecB: number[]): number {
-  let dotProduct = 0.0;
-  let normA = 0.0;
-  let normB = 0.0;
-
-  for (let i = 0; i < vecA.length; i++) {
-    dotProduct += vecA[i] * vecB[i];
-    normA += vecA[i] * vecA[i];
-    normB += vecB[i] * vecB[i];
-  }
-
-  if (normA === 0 || normB === 0) {
-    return 0;
-  } else {
-    return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-  }
-}
-
-// An index range expression is always a chained list of:
-//
-// 0 or more equality expressions defined with .eq.
-// [Optionally] A lower bound expression defined with .gt or .gte.
-// [Optionally] An upper bound expression defined with .lt or .lte.
-function validateIndexRangeExpression(
-  source: Source & { type: "IndexRange" },
-  fields: string[],
-) {
-  let fieldIndex = 0;
-  let state: "eq" | "gt" | "lt" | "done" = "eq";
-  for (const [filterIndex, filter] of source.range.entries()) {
-    if (state === "done") {
-      throw new Error(
-        `Incorrect operator used in \`withIndex\`, cannot chain ` +
-          `more operators after both \`.gt\` and \`.lt\` were already used, ` +
-          `got \`${printIndexOperator(filter)}\`.`,
-      );
-    }
-
-    const filterType: "eq" | "gt" | "lt" =
-      filter.type == "Gt" || filter.type == "Gte"
-        ? "gt"
-        : filter.type == "Lt" || filter.type == "Lte"
-          ? "lt"
-          : "eq";
-
-    switch (`${state}|${filterType}`) {
-      // Allow to operate on the current indexed field
-      case "eq|eq":
-      case "eq|gt":
-      case "eq|lt":
-        if (filter.fieldPath === fields[fieldIndex]) {
-          fieldIndex += 1;
-          state = filterType;
-          continue;
-        }
-        throw new Error(
-          `Incorrect field used in \`withIndex\`, ` +
-            `expected "${fields[fieldIndex]}", got "${filter.fieldPath}"`,
-        );
-
-      // Allow to operate on the previous field (gt and lt must operate on same field)
-      case "lt|gt":
-      case "gt|lt":
-        if (fieldIndex > 0 && filter.fieldPath === fields[fieldIndex - 1]) {
-          state = "done";
-          continue;
-        }
-        throw new Error(
-          `Incorrect field used in \`withIndex\`, ` +
-            `\`.gt\` and \`.lt\` must operate on the same field, ` +
-            `expected "${fields[fieldIndex - 1]}", got "${filter.fieldPath}"`,
-        );
-
-      default:
-        throw new Error(
-          `Incorrect operator used in \`withIndex\`, ` +
-            `cannot chain \`.${filter.type.toLowerCase()}()\` ` +
-            `after \`.${source.range[filterIndex - 1].type.toLowerCase()}()\``,
-        );
-    }
-  }
-}
-
-function printIndexOperator(filter: SerializedRangeExpression) {
-  return `.${filter.type.toLowerCase()}(${filter.fieldPath}, ${JSON.stringify(filter.value)})`;
-}
-
-function validateFieldNames(validator: ValidatorJSON) {
-  if (validator.type === "object") {
-    Object.keys(validator.value).forEach((fieldName) => {
-      if (!isValidIdentifier(fieldName)) {
-        throw new Error(
-          `Field names must be valid identifiers, got "${fieldName}"`,
-        );
-      }
-    });
-  }
-
-  if (validator.type === "union") {
-    validator.value.forEach(validateFieldNames);
-  }
-}
-
-function isValidIdentifier(name: string) {
-  return /(^_(id|creationTime)$)|^[a-zA-Z][a-zA-Z0-9_]*$/.test(name);
+  return { $nonSimpleObject: `${value as any}` };
 }
 
 type ObjectFieldType = { fieldType: ValidatorJSON; optional: boolean };
@@ -1370,275 +237,46 @@ type ValidatorJSON =
   | { type: "object"; value: Record<string, ObjectFieldType> }
   | { type: "union"; value: ValidatorJSON[] };
 
-// The backend rejects invalid validator definitions when parsing them, before
-// any value is checked, so walk the whole validator up front.
 function validateValidatorDefinition(validator: ValidatorJSON) {
-  switch (validator.type) {
-    case "array":
-      validateValidatorDefinition(validator.value);
-      return;
-    case "union":
-      validator.value.forEach(validateValidatorDefinition);
-      return;
-    case "object":
-      Object.values(validator.value).forEach(({ fieldType }) =>
-        validateValidatorDefinition(fieldType),
-      );
-      return;
-    case "record":
-      validateRecordDefinition(validator);
-      validateValidatorDefinition(validator.keys);
-      validateValidatorDefinition(validator.values.fieldType);
-      return;
-  }
-}
-
-// Mirrors the backend's checks when it parses a record validator.
-function validateRecordDefinition(
-  validator: Extract<ValidatorJSON, { type: "record" }>,
-) {
-  if (!isStringSubtype(validator.keys)) {
-    throw new Error(
-      `Records can only have string keys. Your validator contains a record with key typed as \`${validator.keys.type}\`, which is not a subtype of \`v.string()\``,
-    );
-  }
-  if (hasStringLiteral(validator.keys)) {
-    throw new Error("Records cannot have string literal keys");
-  }
-}
-
-function isStringSubtype(validator: ValidatorJSON): boolean {
-  switch (validator.type) {
-    case "string":
-    case "id":
-      return true;
-    case "literal":
-      return typeof validator.value === "string";
-    case "union":
-      return validator.value.every(isStringSubtype);
-    default:
-      return false;
-  }
-}
-
-function hasStringLiteral(validator: ValidatorJSON): boolean {
-  if (validator.type === "literal") {
-    return typeof validator.value === "string";
-  }
-  if (validator.type === "union") {
-    return validator.value.some(hasStringLiteral);
-  }
-  return false;
-}
-
-function formatLiteral(value: unknown) {
-  return Object.is(value, -0) ? "-0" : `${value as any}`;
-}
-
-function validateValidator(validator: ValidatorJSON, value: any) {
-  switch (validator.type) {
-    case "null": {
-      if (value !== null) {
-        throw new Error(`Validator error: Expected \`null\`, got \`${value}\``);
-      }
-      return;
-    }
-    case "number": {
-      if (typeof value !== "number") {
-        throw new Error(
-          `Validator error: Expected \`number\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "bigint": {
-      if (typeof value !== "bigint") {
-        throw new Error(
-          `Validator error: Expected \`bigint\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "commitTs": {
-      if (
-        typeof value !== "bigint" &&
-        !(value instanceof CommitTsPlaceholder)
-      ) {
-        throw new Error(
-          `Validator error: Expected \`v.commitTs()\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "boolean": {
-      if (typeof value !== "boolean") {
-        throw new Error(
-          `Validator error: Expected \`boolean\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "string": {
-      if (typeof value !== "string") {
-        throw new Error(
-          `Validator error: Expected \`string\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "bytes": {
-      if (!(value instanceof ArrayBuffer)) {
-        throw new Error(
-          `Validator error: Expected \`ArrayBuffer\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "function": {
-      if (typeof value !== "string" || !value.startsWith("function://")) {
-        throw new Error(
-          `Validator error: Expected \`v.function()\`, got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "any": {
-      return;
-    }
-    case "literal": {
-      const expected = jsonToConvex(validator.value);
-      // Like the backend, distinguish -0 from 0 and match NaN with NaN.
-      if (!Object.is(value, expected)) {
-        throw new Error(
-          `Validator error: Expected \`${formatLiteral(expected)}\`, got \`${formatLiteral(value)}\``,
-        );
-      }
-      return;
-    }
-    case "id": {
-      if (typeof value !== "string") {
-        throw new Error(
-          `Validator error: Expected \`string\`, got \`${value}\``,
-        );
-      }
-      if (tableNameFromId(value) !== validator.tableName) {
-        throw new Error(
-          `Validator error: Expected ID for table "${validator.tableName}", got \`${value}\``,
-        );
-      }
-      return;
-    }
-    case "array": {
-      if (!Array.isArray(value)) {
-        throw new Error(
-          `Validator error: Expected \`Array\`, got \`${value}\``,
-        );
-      }
-      for (const v of value) {
-        validateValidator(validator.value, v);
-      }
-      return;
-    }
-    case "record": {
-      if (
-        typeof value !== "object" ||
-        value === null ||
-        !isSimpleObject(value)
-      ) {
-        throw new Error(
-          `Validator error: Expected a plain old JavaScript \`object\`, got \`${value}\``,
-        );
-      }
-      for (const [key, entry] of Object.entries(value)) {
-        // The client drops `undefined` entries when serializing.
-        if (entry === undefined) {
-          continue;
-        }
-        validateValidator(validator.keys, key);
-        validateValidator(validator.values.fieldType, entry);
-      }
-      return;
-    }
-    case "union": {
-      let isValid = false;
-      for (const v of validator.value) {
-        try {
-          validateValidator(v, value);
-          isValid = true;
-          break;
-        } catch {
-          // Ignore
-        }
-      }
-      if (!isValid) {
-        throw new Error(
-          `Validator error: Expected one of ${validator.value.map((v) => v.type).join(", ")}, got \`${JSON.stringify(convexToJson(value))}\``,
-        );
-      }
-      return;
-    }
-    case "object": {
-      if (typeof value !== "object") {
-        throw new Error(
-          `Validator error: Expected \`object\`, got \`${value}\``,
-        );
-      }
-      if (!isSimpleObject(value)) {
-        throw new Error(
-          `Validator error: Expected a plain old JavaScript \`object\`, got \`${value}\``,
-        );
-      }
-      for (const [k, { fieldType, optional }] of Object.entries(
-        validator.value,
-      )) {
-        if (value[k] === undefined) {
-          if (!optional) {
-            throw new Error(
-              `Validator error: Missing required field \`${k}\` in object`,
-            );
-          }
-        } else {
-          validateValidator(fieldType, value[k]);
-        }
-      }
-      for (const k of Object.keys(value)) {
-        if (validator.value[k] === undefined) {
-          throw new Error(
-            `Validator error: Unexpected field \`${k}\` in object`,
-          );
-        }
-      }
-      return;
-    }
-  }
+  callRust("validateValidatorDefinition", { validator });
 }
 
 function syscallImpl() {
   return (op: string, jsonArgs: string) => {
     const args = JSON.parse(jsonArgs);
-    const db = getDb();
+    const { handleId } = getConvexGlobal();
+    const componentPath = getCurrentComponentPath();
     switch (op) {
       case "1.0/getSnapshotTs": {
-        return JSON.stringify(
-          convexToJson(getTransactionManager().getSnapshotTs()),
-        );
+        return JSON.stringify(callRust("getSnapshotTs", { handleId }));
       }
       case "1.0/queryStream": {
         const { query } = args;
-        const tracker = getTransactionManager().getMetricsTracker();
-        tracker?.trackIndexRange();
-        const queryId = db.startQuery(query);
-        return JSON.stringify({ queryId });
+        return JSON.stringify(
+          callRust("queryStart", {
+            handleId,
+            componentPath,
+            query,
+            trackMetrics: true,
+          }),
+        );
       }
       case "1.0/queryCleanup": {
-        return JSON.stringify({});
+        return JSON.stringify(
+          callRust("queryCleanup", {
+            handleId,
+            componentPath,
+            queryId: args.queryId ?? null,
+          }),
+        );
       }
       case "1.0/db/normalizeId": {
-        const idString: string = args.idString;
-        const tableName = tableNameFromId(idString);
-        return JSON.stringify({
-          id: tableName === args.table ? idString : null,
-        });
+        return JSON.stringify(
+          callRust("dbNormalizeId", {
+            table: args.table,
+            idString: args.idString,
+          }),
+        );
       }
       default: {
         throw new Error(`\`convexTest\` does not support syscall: "${op}"`);
@@ -1664,31 +302,6 @@ class AuthFake {
   }
 }
 
-// Maps the `UserIdentity` attributes to the JWT claims they are derived from,
-// as documented on `UserIdentity`. `tokenIdentifier` is left out because it is
-// computed by the backend from `iss` and `sub` rather than being a claim.
-const JWT_CLAIM_BY_IDENTITY_ATTRIBUTE: Record<string, string> = {
-  subject: "sub",
-  issuer: "iss",
-  name: "name",
-  givenName: "given_name",
-  familyName: "family_name",
-  nickname: "nickname",
-  preferredUsername: "preferred_username",
-  profileUrl: "profile",
-  pictureUrl: "picture",
-  email: "email",
-  emailVerified: "email_verified",
-  gender: "gender",
-  birthday: "birthdate",
-  timezone: "zoneinfo",
-  language: "locale",
-  phoneNumber: "phone_number",
-  phoneNumberVerified: "phone_number_verified",
-  address: "address",
-  updatedAt: "updated_at",
-};
-
 function base64UrlEncode(value: string) {
   return base64UrlEncodeBytes(new TextEncoder().encode(value));
 }
@@ -1702,29 +315,6 @@ function base64UrlEncodeBytes(bytes: Uint8Array) {
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");
-}
-
-// Builds the token `withIdentity` pretends the request was authenticated with.
-// Real tokens are signed by an identity provider; this one is unsecured
-// (`"alg": "none"`, empty signature).
-function createTestJwt(identity: Record<string, any>) {
-  const claims: Record<string, any> = Object.create(null);
-  for (const [attribute, value] of Object.entries(identity)) {
-    if (value === undefined || attribute === "tokenIdentifier") {
-      continue;
-    }
-    // Custom claims are used as is, known attributes use their claim name.
-    const claimName = Object.hasOwn(JWT_CLAIM_BY_IDENTITY_ATTRIBUTE, attribute)
-      ? JWT_CLAIM_BY_IDENTITY_ATTRIBUTE[attribute]
-      : attribute;
-    claims[claimName] = value;
-  }
-  // The identity provider always determines who the user is.
-  claims.iss = identity.issuer;
-  claims.sub = identity.subject;
-  const header = base64UrlEncode(JSON.stringify({ alg: "none", typ: "JWT" }));
-  const payload = base64UrlEncode(JSON.stringify(claims));
-  return `${header}.${payload}.`;
 }
 
 // Limits the backend puts on tokens from `ctx.auth.signJwt`.
@@ -1928,14 +518,14 @@ async function deploymentJwks(): Promise<DeploymentJwks> {
 // without auth context, even if they were scheduled from an authenticated
 // function.
 async function runScheduledFunction({
-  db,
+  handleId,
   jobId,
   componentPath,
   functionPath,
   args,
   name,
 }: {
-  db: DatabaseFake;
+  handleId: number;
   jobId: GenericId<"_scheduled_functions">;
   componentPath: string;
   functionPath: FunctionPath;
@@ -1957,21 +547,11 @@ async function runScheduledFunction({
       const canceled = await withAuth().runInComponent(
         componentPath,
         async () => {
-          const job = db.get("_scheduled_functions", jobId) as
-            ScheduledFunction | undefined;
-          if (!job) return true;
-          if (job.state.kind === "canceled") {
-            return true;
-          }
-          if (job.state.kind !== "pending") {
-            throw new Error(
-              `\`convexTest\` invariant error: Unexpected scheduled function state when starting it: ${job.state.kind}`,
-            );
-          }
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "inProgress" },
-          });
-          return false;
+          return callRust<{ canceled: boolean }>("schedulerJobStart", {
+            handleId,
+            componentPath,
+            jobId,
+          }).canceled;
         },
       );
       if (canceled) {
@@ -1982,25 +562,23 @@ async function runScheduledFunction({
       } catch (error) {
         console.error(`Error when running scheduled function ${name}`, error);
         await withAuth().runInComponent(componentPath, async () => {
-          db.patch("_scheduled_functions", jobId, {
-            state: { kind: "failed" },
-            completedTime: Date.now(),
+          callRust("schedulerJobComplete", {
+            handleId,
+            componentPath,
+            jobId,
+            succeeded: false,
+            nowMs: Date.now(),
           });
         });
         return;
       }
       await withAuth().runInComponent(componentPath, async () => {
-        const job = db.get("_scheduled_functions", jobId) as ScheduledFunction;
-        if (job.state.kind === "canceled") {
-          return;
-        }
-        if (job.state.kind !== "inProgress") {
-          throw new Error(
-            `\`convexTest\` invariant error: Unexpected scheduled function state after it finished running: ${job.state.kind}`,
-          );
-        }
-        db.patch("_scheduled_functions", jobId, {
-          state: { kind: "success" },
+        callRust("schedulerJobComplete", {
+          handleId,
+          componentPath,
+          jobId,
+          succeeded: true,
+          nowMs: Date.now(),
         });
       });
     }),
@@ -2010,28 +588,30 @@ async function runScheduledFunction({
 function asyncSyscallImpl() {
   return async (op: string, jsonArgs: string): Promise<string> => {
     const args = JSON.parse(jsonArgs);
-    const db = getDb();
-    const tracker = getTransactionManager().getMetricsTracker();
-    function getAndTrack(table: string, id: GenericId<string>) {
-      const doc = db.get(table, id);
-      if (doc !== null) {
-        tracker?.trackRead(getDocumentSize(doc));
-      }
-      return doc;
-    }
+    const { handleId } = getConvexGlobal();
+    const componentPath = getCurrentComponentPath();
     switch (op) {
       case "1.0/get": {
         const { table, id } = args;
-        tracker?.trackIndexRange();
-        const doc = getAndTrack(table, id);
-        return JSON.stringify(convexToJson(doc));
+        return JSON.stringify(
+          callRust("dbGet", {
+            handleId,
+            componentPath,
+            ...(table !== undefined ? { table } : {}),
+            id,
+            trackMetrics: true,
+          }),
+        );
       }
       case "1.0/queryStreamNext": {
-        const { value, done } = db.queryNext(args.queryId);
-        if (!done && value !== null) {
-          tracker?.trackRead(getDocumentSize(value));
-        }
-        return JSON.stringify(convexToJson({ value, done }));
+        return JSON.stringify(
+          callRust("queryNext", {
+            handleId,
+            componentPath,
+            queryId: args.queryId,
+            trackMetrics: true,
+          }),
+        );
       }
       case "1.0/queryPage": {
         const {
@@ -2053,62 +633,69 @@ function asyncSyscallImpl() {
             );
           }
         }
-        tracker?.trackIndexRange();
-        const { page, isDone, continueCursor, splitCursor, pageStatus } =
-          db.paginate({
+        return JSON.stringify(
+          callRust("queryPaginate", {
+            handleId,
+            componentPath,
             query,
             cursor,
-            endCursor,
+            endCursor: endCursor ?? null,
             pageSize,
-            maximumRowsRead,
-            maximumBytesRead,
-            // Charge every row entering the pipeline, before post-query filters.
-            onRead: (doc) => tracker?.trackRead(getDocumentSize(doc)),
-          });
-        return JSON.stringify(
-          convexToJson({
-            page,
-            isDone,
-            continueCursor,
-            splitCursor,
-            pageStatus,
+            maximumRowsRead: maximumRowsRead ?? null,
+            maximumBytesRead: maximumBytesRead ?? null,
+            trackMetrics: true,
           }),
         );
       }
       case "1.0/insert": {
-        const _id = db.insert(args.table, jsonToConvex(args.value));
-        tracker?.trackWrite(getConvexSize(db.get(args.table, _id)));
-        return JSON.stringify({ _id });
+        return JSON.stringify(
+          callRust("dbInsert", {
+            handleId,
+            componentPath,
+            table: args.table,
+            value: args.value,
+            nowMs: Date.now(),
+            trackMetrics: true,
+          }),
+        );
       }
       case "1.0/shallowMerge": {
         const { table, id, value } = args;
-        getAndTrack(table, id);
-        db.patch(table, id, value);
-        tracker?.trackWrite(getConvexSize(db.get(table, id)));
+        callRust("dbPatch", {
+          handleId,
+          componentPath,
+          ...(table !== undefined ? { table } : {}),
+          id,
+          value,
+          trackMetrics: true,
+        });
         return JSON.stringify({});
       }
       case "1.0/replace": {
         const { table, id, value } = args;
-        getAndTrack(table, id);
-        db.replace(table, id, value);
-        tracker?.trackWrite(getConvexSize(db.get(table, id)));
+        callRust("dbReplace", {
+          handleId,
+          componentPath,
+          ...(table !== undefined ? { table } : {}),
+          id,
+          value,
+          trackMetrics: true,
+        });
         return JSON.stringify({});
       }
       case "1.0/remove": {
         const { table, id } = args;
-        getAndTrack(table, id);
-        db.delete(table, id);
-        tracker?.trackWrite(0);
+        callRust("dbDelete", {
+          handleId,
+          componentPath,
+          ...(table !== undefined ? { table } : {}),
+          id,
+          trackMetrics: true,
+        });
         return JSON.stringify({});
       }
       case "1.0/getTransactionMetrics": {
-        if (tracker) {
-          return JSON.stringify(convexToJson(tracker.getTransactionMetrics()));
-        }
-        throw new Error(
-          "getTransactionMetrics() can only be called from a query or mutation. " +
-            "It is not available in actions or outside of a Convex function.",
-        );
+        return JSON.stringify(callRust("getTransactionMetrics", { handleId }));
       }
       case "1.0/getFunctionMetadata": {
         const ctx = executionContextStorage.getStore();
@@ -2260,25 +847,19 @@ function asyncSyscallImpl() {
         const functionPath = getFunctionPathFromAddress(functionAddress);
         // Load the component eagerly so a missing registration fails here.
         getComponentInfo(functionPath.componentPath);
-        // Convert args to a Convex value before storing them or passing them to the function
+
         const parsedArgs = jsonToConvex(fnArgs);
-        // Scheduled arguments cannot contain pending values
-        if (hasPendingValues(parsedArgs)) {
-          throw new Error(
-            `Invalid arguments for "${functionPath.udfPath}": a scheduled ` +
-              `function cannot take an unresolved placeholder value.`,
-          );
-        }
-
-        tracker?.trackScheduledFunction(getConvexSize(parsedArgs));
-
-        const jobId = db.insert("_scheduled_functions", {
-          args: [parsedArgs],
-          name: functionPath.udfPath,
-          scheduledTime: tsInSecs * 1000,
-          state: { kind: "pending" },
+        const { jobId } = callRust<{
+          jobId: GenericId<"_scheduled_functions">;
+        }>("scheduleJob", {
+          handleId,
+          componentPath,
+          udfPath: functionPath.udfPath,
+          args: fnArgs,
+          tsInSecs,
+          nowMs: Date.now(),
+          trackMetrics: true,
         });
-        const componentPath = getCurrentComponentPath();
         // Capture the current test's ConvexGlobal so the scheduled
         // function callback (which runs via setTimeout, outside the
         // original ALS context) uses the correct test state.
@@ -2288,14 +869,13 @@ function asyncSyscallImpl() {
         // the scheduled function starts as a fresh top-level execution
         // rather than inheriting a stale parent lock.
         nestedTxStorage.exit(() => {
-          scheduler.timerScheduled();
           frameworkSetTimeout(
             () => {
               scheduler.timerFired();
               const promise = convexGlobalStorage
                 .run(capturedGlobal, () =>
                   runScheduledFunction({
-                    db,
+                    handleId,
                     jobId,
                     componentPath,
                     functionPath,
@@ -2316,15 +896,11 @@ function asyncSyscallImpl() {
         return JSON.stringify(convexToJson(jobId));
       }
       case "1.0/actions/cancel_job": {
-        // TODO: Match the remaining backend cancellation semantics: tasks
-        // scheduled after cancellation, including through nested calls, should
-        // start canceled. A canceled action should stay canceled if it later
-        // throws, and canceling a terminal job should leave its state unchanged.
         await withAuth().run(async () => {
-          // Actions may cancel their own job; only mutation cancellation
-          // checks the scheduled request ID.
-          db.patch("_scheduled_functions", args.id, {
-            state: { kind: "canceled" },
+          callRust("schedulerCancelJob", {
+            handleId,
+            componentPath,
+            jobId: args.id,
           });
         });
         return JSON.stringify({});
@@ -2333,15 +909,18 @@ function asyncSyscallImpl() {
         const {
           query: { indexName, limit, vector, expressions },
         } = args;
-        const results = db.vectorSearch(
-          indexName,
-          vector,
-          // Probably an unintentional implementation in Convex
-          // where expressions is only a single expression
-          expressions === null ? [] : [expressions],
-          limit,
+        return JSON.stringify(
+          callRust("vectorSearch", {
+            handleId,
+            componentPath,
+            indexName,
+            vector,
+            // Probably an unintentional implementation in Convex
+            // where expressions is only a single expression
+            expressions: expressions === null ? [] : [expressions],
+            limit,
+          }),
         );
-        return JSON.stringify(convexToJson({ results }));
       }
       case "1.0/cancel_job": {
         const { id } = args;
@@ -2358,97 +937,71 @@ function asyncSyscallImpl() {
           );
           return JSON.stringify(null);
         }
-        db.patch("_scheduled_functions", id, { state: { kind: "canceled" } });
+        callRust("schedulerCancelJob", {
+          handleId,
+          componentPath,
+          jobId: id,
+        });
         return JSON.stringify({});
       }
       case "1.0/storageDelete": {
         const { storageId } = args;
-        const metadata = db.get("_storage", storageId);
-        if (metadata !== null && db.isPendingFile(storageId)) {
-          tracker?.untrackFileWrite(metadata.size as number);
-        }
-        await writeToDatabase(async (db) => {
-          db.delete("_storage", storageId);
+        await writeToDatabase(async () => {
+          callRust("storageDelete", {
+            handleId,
+            componentPath,
+            storageId,
+            trackMetrics: true,
+          });
         });
         return JSON.stringify({});
       }
       case "1.0/storageGetUrl": {
         const { storageId } = args;
-        const metadata = db.get("_storage", storageId);
-        if (metadata === null) {
-          return JSON.stringify(null);
-        }
-        const { sha256 } = metadata;
-        // In the real backend the URL ofc isn't the sha
-        const url =
-          "https://some-deployment.convex.cloud/api/storage/" +
-          (sha256 as string);
-        return JSON.stringify(convexToJson(url));
+        return JSON.stringify(
+          callRust("storageGetUrl", {
+            handleId,
+            componentPath,
+            storageId,
+          }),
+        );
       }
       case "1.0/storageStore": {
         const { blob, contentType, sha256: expectedSha256 } = args;
-        const bytes = Base64.toByteArray(blob) as Uint8Array<ArrayBuffer>;
-        const type = contentType || undefined;
-        const file = new Blob([bytes], { type });
-        const sha256 = await blobSha(file);
-        if (expectedSha256 != null && expectedSha256 !== sha256) {
-          throw new Error(
-            `Sha256 mismatch. Expected: ${expectedSha256} Actual: ${sha256}`,
-          );
-        }
-        tracker?.trackFileWrite(bytes.length);
-        const storageId = await writeToDatabase(async (db) => {
-          const storageId = db.insert("_storage", {
-            size: bytes.length,
-            sha256,
-            ...(type !== undefined ? { contentType: type } : {}),
-          });
-          db.storeFile(storageId, file);
-          return storageId;
+        const storageId = await writeToDatabase(async () => {
+          return callRust<{ storageId: string }>("storageStore", {
+            handleId,
+            componentPath,
+            blobBase64: blob,
+            contentType: contentType || null,
+            expectedSha256: expectedSha256 ?? null,
+            nowMs: Date.now(),
+            trackMetrics: true,
+          }).storageId;
         });
         return JSON.stringify(convexToJson(storageId));
       }
       case "1.0/storageGet": {
         const { storageId } = args;
-        const file = db.getFile(storageId);
-        if (file == null) {
-          return JSON.stringify(null);
-        }
-        const metadata = db.get("_storage", storageId)!;
-        const fileKey = `${db.componentPath}:${storageId}`;
-        const filesRead = getTransactionManager().getFilesRead();
-        if (!db.isPendingFile(storageId) && !filesRead.has(fileKey)) {
-          tracker?.trackFileRead(metadata.size as number);
-          filesRead.add(fileKey);
-        }
-        return JSON.stringify({
-          blob: Base64.fromByteArray(new Uint8Array(await file.arrayBuffer())),
-          contentType: metadata.contentType ?? null,
-        });
+        return JSON.stringify(
+          callRust("storageGet", {
+            handleId,
+            componentPath,
+            storageId,
+            trackMetrics: true,
+          }),
+        );
       }
       case "1.0/storageGenerateUploadUrl": {
-        // In the real backend the token is cryptographically secure
-        const url =
-          "https://some-deployment.convex.cloud/api/storage/upload?token=" +
-          Math.random();
-        return JSON.stringify(convexToJson(url));
+        return JSON.stringify(
+          callRust("storageGenerateUploadUrl", { handleId }),
+        );
       }
       case "1.0/count": {
         const { table } = args;
-        const queryId = db.startQuery({
-          source: { type: "FullTableScan", tableName: table, order: "asc" },
-          operators: [],
-        });
-        let count = 0;
-
-        while (true) {
-          const result = db.queryNext(queryId);
-          if (result.done) {
-            break;
-          }
-          count += 1;
-        }
-        return JSON.stringify(count);
+        return JSON.stringify(
+          callRust("dbCount", { handleId, componentPath, table }),
+        );
       }
       case "1.0/auditLog": {
         return JSON.stringify(null);
@@ -2513,23 +1066,41 @@ function asyncSyscallImpl() {
 
 function jsSyscallImpl() {
   return async (op: string, args: Record<string, any>): Promise<any> => {
-    const db = getDb();
+    const { handleId } = getConvexGlobal();
+    const componentPath = getCurrentComponentPath();
     switch (op) {
       case "storage/storeBlob": {
         const { blob } = args as { blob: Blob };
-        return await writeToDatabase(async (db) => {
-          const storageId = db.insert("_storage", {
-            size: blob.size,
-            sha256: await blobSha(blob),
-            ...(blob.type ? { contentType: blob.type } : {}),
-          });
-          db.storeFile(storageId, blob);
-          return storageId;
+        return await writeToDatabase(async () => {
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const blobBase64 = Base64.fromByteArray(bytes);
+          return callRust<{ storageId: string }>("storageStore", {
+            handleId,
+            componentPath,
+            blobBase64,
+            contentType: blob.type || null,
+            expectedSha256: null,
+            nowMs: Date.now(),
+            trackMetrics: false,
+          }).storageId;
         });
       }
       case "storage/getBlob": {
         const { storageId } = args as { storageId: GenericId<"_storage"> };
-        return db.getFile(storageId);
+        const res = callRust<{
+          blob: string;
+          contentType: string | null;
+        } | null>("storageGet", {
+          handleId,
+          componentPath,
+          storageId,
+          trackMetrics: false,
+        });
+        if (res === null) {
+          return null;
+        }
+        const bytes = Base64.toByteArray(res.blob) as Uint8Array<ArrayBuffer>;
+        return new Blob([bytes], { type: res.contentType ?? undefined });
       }
       default: {
         throw new Error(`\`convexTest\` does not support js syscall: "${op}"`);
@@ -2539,22 +1110,14 @@ function jsSyscallImpl() {
 }
 
 // If we're in action, wrap the write in a transaction.
-async function writeToDatabase<T>(impl: (db: DatabaseFake) => Promise<T>) {
-  const db = getDb();
+async function writeToDatabase<T>(impl: () => Promise<T>) {
   if (!getTransactionManager().isInCurrentTransaction()) {
     return await withAuth().run(async () => {
-      return await impl(db);
+      return await impl();
     });
   } else {
-    return await impl(db);
+    return await impl();
   }
-}
-
-async function blobSha(blob: Blob) {
-  const arrayBuffer = await blob.arrayBuffer();
-  const hashBuffer = await crypto.subtle.digest("SHA-256", arrayBuffer);
-  const hashArray = new Uint8Array(hashBuffer);
-  return btoa(String.fromCharCode(...hashArray));
 }
 
 export type TestConvex<SchemaDef extends SchemaDefinition<any, boolean>> =
@@ -3039,14 +1602,6 @@ function formatUnregisteredComponentError(componentPath: string): string {
   );
 }
 
-function getDbForComponent(componentPath: string) {
-  return getComponentInfo(componentPath).db;
-}
-
-function getDb() {
-  return getDbForComponent(getCurrentComponentPath());
-}
-
 function getTransactionManager() {
   return getConvexGlobal().transactionManager;
 }
@@ -3118,7 +1673,6 @@ function findModulesRoot(modulesPaths: string[], userProvidedModules: boolean) {
 }
 
 type ComponentInfo = {
-  db: DatabaseFake;
   modules: ReturnType<typeof moduleCache>;
 };
 
@@ -3173,6 +1727,7 @@ function newRequestId() {
 }
 
 type ConvexGlobal = {
+  handleId: number;
   components: Record<string, ComponentInfo>;
   transactionManager: TransactionManager;
   scheduler: Scheduler;
@@ -3436,26 +1991,22 @@ function ensureGlobalProxy() {
 
 // Per-test scheduler state: tracks executions of scheduled functions that
 // have been fired (their setTimeout callback has run) but haven't yet
-// settled.
+// settled. Pending timer count is owned by the Rust engine.
 class Scheduler {
   private _inFlight: Set<Promise<void>> = new Set();
-  // Number of setTimeouts registered for scheduled functions that haven't
-  // fired yet. Timers registered while real timers were active cannot be
-  // fired by advancing fake timers — they need real event loop turns —
-  // so `finishAllScheduledFunctions` uses this to know whether to keep
-  // yielding instead of returning early.
-  private _pendingTimerCount = 0;
 
-  timerScheduled() {
-    this._pendingTimerCount += 1;
-  }
+  constructor(private readonly _handleId: number) {}
 
   timerFired() {
-    this._pendingTimerCount -= 1;
+    callRust("schedulerTimerFired", { handleId: this._handleId });
   }
 
   anyPendingTimers(): boolean {
-    return this._pendingTimerCount > 0;
+    return (
+      callRust<{ pendingTimers: number }>("schedulerStatus", {
+        handleId: this._handleId,
+      }).pendingTimers > 0
+    );
   }
 
   add(promise: Promise<void>) {
@@ -3478,69 +2029,38 @@ class Scheduler {
 }
 
 class TransactionManager {
-  // The DatabaseFake is used in the Convex global,
-  // and so it restricts `convexTest` to run one function
-  // at a time.
-  // We force sequential execution to make sure actions
-  // can run mutations in parallel.
+  // Serializes top-level transactions in JS while Rust owns all DB write
+  // stacks, metrics layers, commit timestamps, and snapshot state.
   private _waitOnCurrentFunction: Promise<void> | null = null;
   private _markTransactionDone: (() => void) | null = null;
-  // Tracks bandwidth usage and enforces limits for the current top-level
-  // transaction (null when none is in progress). Like the per-component
-  // `DatabaseFake`, it owns a stack of nested transaction layers; we drive its
-  // `startTransaction` / `commit` / `rollback` in lockstep with the databases'.
-  private _metricsTracker: TransactionMetricsTracker | null = null;
-  private _limitsConfig: Partial<TransactionMetrics> | boolean;
-  // The latest committed transaction's timestamp, in Unix nanoseconds.
-  // Zero represents the initial empty database, before any commits.
-  private _lastCommitTs: bigint = 0n;
   // Milliseconds pinned at top-level transaction start, shared by nested calls.
   private _udfTime: number | null = null;
-  // Files already read by the current top-level transaction, including by
-  // nested calls that rolled back. Reading one again doesn't count toward the
-  // read limits.
-  private _filesRead: Set<string> | null = null;
 
-  constructor(limitsConfig: Partial<TransactionMetrics> | boolean = false) {
-    this._limitsConfig = limitsConfig;
-  }
+  constructor(private readonly _handleId: number) {}
 
   async begin(
     isNested: boolean,
     transactionLimits?: Partial<TransactionMetrics>,
   ) {
-    // Take a lock only for the top-level of each transaction.
-    // Nested transactions are not isolated so if you `Promise.all` on multiple
-    // `ctx.runMutation` or `ctx.runQuery` calls, they won't be serialized.
     if (!isNested) {
-      // Note the loop is important, as the current promise might resolve and a
-      // new transaction could start before we get woken up.
-      // This is the standard pattern for condition variables:
-      // https://en.wikipedia.org/wiki/Monitor_(synchronization)
       while (this._waitOnCurrentFunction !== null) {
         await this._waitOnCurrentFunction;
       }
-      // Round up in bigint arithmetic so a one-nanosecond commit clock tick
-      // cannot disappear when converted to milliseconds.
-      this._udfTime = Math.max(
-        frameworkNow(),
-        Number((this._lastCommitTs + 999_999n) / 1_000_000n),
-      );
       this._waitOnCurrentFunction = new Promise((resolve) => {
         this._markTransactionDone = resolve;
       });
-      this._metricsTracker = new TransactionMetricsTracker(this._limitsConfig);
-      this._filesRead = new Set();
     }
-    const convex = getConvexGlobal();
-    for (const component of Object.values(convex.components)) {
-      component.db.startTransaction();
+    const { udfTime } = callRust<{ udfTime: number }>("beginTransaction", {
+      handleId: this._handleId,
+      isNested,
+      nowMs: frameworkNow(),
+      transactionLimits: transactionLimits ?? null,
+    });
+    if (!isNested) {
+      this._udfTime = udfTime;
     }
-    this._metricsTracker?.startTransaction(transactionLimits);
   }
 
-  // Used to distinguish between mutation and action execution
-  // environment.
   isInTransaction() {
     return this._waitOnCurrentFunction !== null;
   }
@@ -3558,18 +2078,6 @@ class TransactionManager {
     return false;
   }
 
-  // The metrics tracker, or null when not inside a transaction.
-  getMetricsTracker(): TransactionMetricsTracker | null {
-    return this._metricsTracker;
-  }
-
-  getFilesRead(): Set<string> {
-    if (this._filesRead === null) {
-      throw new Error("Transaction not started");
-    }
-    return this._filesRead;
-  }
-
   getTime(): number {
     if (this._udfTime === null) {
       throw new Error("Transaction not started");
@@ -3577,44 +2085,26 @@ class TransactionManager {
     return this._udfTime;
   }
 
-  getSnapshotTs(): bigint {
-    if (!this.isInTransaction()) {
-      throw new Error(
-        "getSnapshotTs() can only be called from a query or mutation.",
-      );
-    }
-    // Top-level transactions are serialized and nested commits don't advance
-    // _lastCommitTs, so it remains the latest commit known at transaction start.
-    return this._lastCommitTs;
-  }
-
-  // Returns the transaction's commit timestamp, or null for a nested commit,
-  // whose writes stay pending until the outermost transaction commits.
-  commit(isNested: boolean): bigint | null {
-    let commitTs: bigint | null = null;
-    if (!isNested) {
-      const nowNanos = BigInt(frameworkNow()) * 1_000_000n;
-      // Assign a new timestamp only when committing the outermost transaction.
-      // Bump by one if the clock is frozen or has moved backwards.
-      commitTs =
-        nowNanos > this._lastCommitTs ? nowNanos : this._lastCommitTs + 1n;
-      this._lastCommitTs = commitTs;
-    }
-    const convex = getConvexGlobal();
-    for (const component of Object.values(convex.components)) {
-      component.db.commit(commitTs);
-    }
-    this._metricsTracker?.commit();
+  // Returns the transaction's commit timestamp in Convex wire JSON, or null
+  // for a nested commit.
+  commit(isNested: boolean): JSONValue | null {
+    const { commitTs } = callRust<{ commitTs: JSONValue | null }>(
+      "commitTransaction",
+      {
+        handleId: this._handleId,
+        isNested,
+        nowMs: frameworkNow(),
+      },
+    );
     this._endTransaction(isNested);
     return commitTs;
   }
 
   rollback(isNested: boolean) {
-    const convex = getConvexGlobal();
-    for (const component of Object.values(convex.components)) {
-      component.db.rollbackWrites();
-    }
-    this._metricsTracker?.rollback();
+    callRust("rollbackTransaction", {
+      handleId: this._handleId,
+      isNested,
+    });
     this._endTransaction(isNested);
   }
 
@@ -3624,33 +2114,18 @@ class TransactionManager {
     }
     if (!isNested) {
       this._udfTime = null;
-      this._metricsTracker = null;
-      this._filesRead = null;
       this._waitOnCurrentFunction = null;
       this._markTransactionDone();
       this._markTransactionDone = null;
     }
   }
 
-  stashWrites(): Map<string, Array<Record<DocumentId, StoredDocument | null>>> {
-    const convex = getConvexGlobal();
-    const stashed = new Map<
-      string,
-      Array<Record<DocumentId, StoredDocument | null>>
-    >();
-    for (const [path, component] of Object.entries(convex.components)) {
-      stashed.set(path, component.db.stashWrites());
-    }
-    return stashed;
+  stashWrites(): void {
+    callRust("stashWrites", { handleId: this._handleId });
   }
 
-  restoreWrites(
-    stashed: Map<string, Array<Record<DocumentId, StoredDocument | null>>>,
-  ) {
-    const convex = getConvexGlobal();
-    for (const [path, writes] of stashed) {
-      convex.components[path].db.restoreWrites(writes);
-    }
+  restoreWrites(): void {
+    callRust("restoreWrites", { handleId: this._handleId });
   }
 }
 
@@ -3747,21 +2222,25 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
   modules: ComponentInfo["modules"],
   limitsConfig: Partial<TransactionMetrics> | boolean,
 ): TestConvex<SchemaDef> {
-  const rootDb = new DatabaseFake(schema ?? null, ROOT_COMPONENT_PATH);
+  const { handleId } = callRust<{ handleId: number }>("createInstance", {
+    schema: exportSchemaForRust(schema ?? null),
+    limitsConfig,
+  });
   const convexGlobal: ConvexGlobal = {
+    handleId,
     components: {
       [ROOT_COMPONENT_PATH]: {
-        db: rootDb,
         modules,
       },
     },
-    transactionManager: new TransactionManager(limitsConfig),
-    scheduler: new Scheduler(),
+    transactionManager: new TransactionManager(handleId),
+    scheduler: new Scheduler(handleId),
     syscall: syscallImpl(),
     asyncSyscall: asyncSyscallImpl(),
     jsSyscall: jsSyscallImpl(),
     deploymentJwtKey: null,
   };
+  instanceCleanupRegistry?.register(convexGlobal, handleId);
   ensureGlobalProxy();
 
   // Wrap all function properties to run within this test's ALS context.
@@ -3783,8 +2262,12 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
     schema: SchemaDefinition<GenericSchema, boolean>,
     glob: Record<string, () => Promise<any>>,
   ) {
+    callRust("registerComponent", {
+      handleId,
+      componentPath,
+      schema: exportSchemaForRust(schema),
+    });
     const componentInfo = {
-      db: new DatabaseFake(schema, componentPath),
       modules: moduleCache(glob),
     };
     convexGlobal.components[componentPath] = componentInfo;
@@ -3799,16 +2282,20 @@ function createConvexTest<SchemaDef extends SchemaDefinition<any, boolean>>(
       ...wrapInContext(withAuth(auth, requestOptions)),
       jwks: () => convexGlobalStorage.run(convexGlobal, deploymentJwks),
       withIdentity(identity: Partial<UserIdentity>) {
-        const subject =
-          identity.subject ?? "" + simpleHash(JSON.stringify(identity));
-        const issuer = identity.issuer ?? "https://convex.test";
-        const tokenIdentifier =
-          identity.tokenIdentifier ?? `${issuer}|${subject}`;
-        const fullIdentity = { ...identity, subject, issuer, tokenIdentifier };
-        return testAccessor(
-          new AuthFake(fullIdentity, createTestJwt(fullIdentity)),
-          requestOptions,
-        );
+        const entries: [string, unknown][] = [];
+        for (const [k, v] of Object.entries(identity)) {
+          if (v !== undefined) {
+            entries.push([k, v]);
+          }
+        }
+        const { identity: fullIdentity, token } = callRust<{
+          identity: Record<string, any>;
+          token: string;
+        }>("synthesizeIdentity", {
+          entries,
+          rawIdentityJson: JSON.stringify(identity),
+        });
+        return testAccessor(new AuthFake(fullIdentity, token), requestOptions);
       },
       withRequestMetadata(
         metadata: Partial<Pick<RequestMetadata, "ip" | "userAgent">>,
@@ -3918,15 +2405,21 @@ function withAuth(
         );
 
       const rawResult = await nestedTxStorage.run(childLock, invokeInContext);
-      const result = jsonToConvex(JSON.parse(rawResult));
+      const parsedRaw = JSON.parse(rawResult);
+      const result = jsonToConvex(parsedRaw);
       // Like the backend, a return value that fails validation rolls back
       // the mutation's writes.
       validateResult?.(result);
 
-      const commitTs = transactionManager.commit(isNested);
-      return commitTs === null
-        ? (result as T)
-        : (resolveCommittedValues(result, commitTs) as T);
+      const commitTsJson = transactionManager.commit(isNested);
+      if (commitTsJson === null) {
+        return result as T;
+      }
+      const resolvedJson = callRust<JSONValue>("resolveCommittedValue", {
+        value: parsedRaw,
+        commitTs: commitTsJson,
+      });
+      return jsonToConvex(resolvedJson) as T;
     } catch (e) {
       transactionManager.rollback(isNested);
       throw deserializeConvexErrorData(e);
@@ -3986,9 +2479,12 @@ function withAuth(
         );
 
       const rawResult = await nestedTxStorage.run(childLock, invokeInContext);
-
-      const result = jsonToConvex(JSON.parse(rawResult));
-      if (!isNested && hasPendingValues(result)) {
+      const parsedRaw = JSON.parse(rawResult);
+      const result = jsonToConvex(parsedRaw);
+      if (
+        !isNested &&
+        callRust<boolean>("hasPendingValues", { value: parsedRaw })
+      ) {
         throw new Error(
           `Function ${functionPath.udfPath} return value invalid: queries ` +
             `cannot return an unresolved placeholder value.`,
@@ -4114,7 +2610,7 @@ function withAuth(
       }
       // Stash pending writes so the query only sees committed state.
       const transactionManager = getTransactionManager();
-      const stashed = transactionManager.stashWrites();
+      transactionManager.stashWrites();
       try {
         const resolved = await resolveFunction(functionPath, "query");
         validateFunctionArgs(
@@ -4143,7 +2639,7 @@ function withAuth(
         );
         return result;
       } finally {
-        transactionManager.restoreWrites(stashed);
+        transactionManager.restoreWrites();
         if (parentLock) {
           parentLock.release();
         }
@@ -4504,14 +3000,22 @@ function validateFunctionArgs(
   functionPath: FunctionPath,
   allowPendingValues: boolean,
 ) {
-  if (!allowPendingValues && hasPendingValues(args)) {
+  const encodedArgs = valueToValidationJson(args);
+  if (
+    !allowPendingValues &&
+    callRust<boolean>("hasPendingValues", { value: encodedArgs })
+  ) {
     throw new Error(
       `Invalid arguments for "${functionPath.udfPath}": an unresolved ` +
         `placeholder value can only be passed to a query or mutation ` +
         `called from a mutation`,
     );
   }
-  validateValidator(argsValidator, resolvePendingValues(args));
+  callRust("validateValue", {
+    validator: argsValidator,
+    value: encodedArgs,
+    resolvePending: true,
+  });
 }
 
 function validateReturnValue(
@@ -4522,7 +3026,11 @@ function validateReturnValue(
 ) {
   if (returnsValidator !== null) {
     try {
-      validateValidator(returnsValidator, resolvePendingValues(result));
+      callRust("validateValue", {
+        validator: returnsValidator,
+        value: valueToValidationJson(result),
+        resolvePending: true,
+      });
     } catch (e) {
       throw new Error(
         `Return value validation failed for ${functionType} "${functionPath.udfPath}":\n${(e as Error).message}`,
@@ -4688,14 +3196,4 @@ async function resolveFunction<T extends RegisteredFunctionKind>(
   const isInternal = (func as { isInternal?: boolean }).isInternal === true;
 
   return { func, functionPath, handler, returns, args, isInternal };
-}
-
-function simpleHash(string: string) {
-  let hash = 0;
-  for (let i = 0; i < string.length; i++) {
-    const char = string.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash = hash & hash; // Convert to 32bit integer
-  }
-  return hash;
 }
