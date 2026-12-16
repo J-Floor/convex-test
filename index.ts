@@ -2042,20 +2042,32 @@ class TransactionManager {
     isNested: boolean,
     transactionLimits?: Partial<TransactionMetrics>,
   ) {
+    let resolveWait: (() => void) | null = null;
     if (!isNested) {
       while (this._waitOnCurrentFunction !== null) {
         await this._waitOnCurrentFunction;
       }
       this._waitOnCurrentFunction = new Promise((resolve) => {
+        resolveWait = resolve;
         this._markTransactionDone = resolve;
       });
     }
-    const { udfTime } = callRust<{ udfTime: number }>("beginTransaction", {
-      handleId: this._handleId,
-      isNested,
-      nowMs: frameworkNow(),
-      transactionLimits: transactionLimits ?? null,
-    });
+    let udfTime: number;
+    try {
+      ({ udfTime } = callRust<{ udfTime: number }>("beginTransaction", {
+        handleId: this._handleId,
+        isNested,
+        nowMs: frameworkNow(),
+        transactionLimits: transactionLimits ?? null,
+      }));
+    } catch (e) {
+      if (!isNested) {
+        this._waitOnCurrentFunction = null;
+        this._markTransactionDone = null;
+        resolveWait?.();
+      }
+      throw e;
+    }
     if (!isNested) {
       this._udfTime = udfTime;
     }
