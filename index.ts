@@ -2042,13 +2042,11 @@ class TransactionManager {
     isNested: boolean,
     transactionLimits?: Partial<TransactionMetrics>,
   ) {
-    let resolveWait: (() => void) | null = null;
     if (!isNested) {
       while (this._waitOnCurrentFunction !== null) {
         await this._waitOnCurrentFunction;
       }
       this._waitOnCurrentFunction = new Promise((resolve) => {
-        resolveWait = resolve;
         this._markTransactionDone = resolve;
       });
     }
@@ -2062,9 +2060,10 @@ class TransactionManager {
       }));
     } catch (e) {
       if (!isNested) {
+        const markDone = this._markTransactionDone;
         this._waitOnCurrentFunction = null;
         this._markTransactionDone = null;
-        resolveWait?.();
+        markDone?.();
       }
       throw e;
     }
